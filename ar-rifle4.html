@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>AR Rifle</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:#05070d;color:#e8ecf4;font:15px/1.4 -apple-system,system-ui,sans-serif;overscroll-behavior:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+button{font:inherit;color:inherit}
+#vr-cam{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;display:none}
+html.cam,html.cam body{background:transparent}
+html.cam #vr-cam{display:block}
+#vr-drag{position:fixed;inset:0;touch-action:none}
+#vr-gl,#vr-hand{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+#vr-cross{position:fixed;left:50%;top:50%;width:26px;height:26px;margin:-13px 0 0 -13px;z-index:4;pointer-events:none}
+#vr-cross::before,#vr-cross::after{content:'';position:absolute;background:#fff;box-shadow:0 0 4px #000}
+#vr-cross::before{left:12px;top:0;width:2px;height:26px}
+#vr-cross::after{top:12px;left:0;height:2px;width:26px}
+#vr-cross.hit::before,#vr-cross.hit::after{background:#ff3b30}
+#vr-score{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:5;padding:6px 16px;border-radius:18px;background:rgba(0,0,0,.55);font-weight:700;font-size:18px;font-variant-numeric:tabular-nums;pointer-events:none;white-space:nowrap}
+#vr-hint{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);z-index:5;padding:5px 12px;border-radius:14px;background:rgba(0,0,0,.5);font-size:12px;color:#c9d3e8;pointer-events:none;text-align:center;max-width:92vw}
+#vr-hud{position:fixed;top:10px;right:10px;display:flex;gap:6px;z-index:6}
+#vr-hud button{width:42px;height:42px;border-radius:21px;border:1px solid #27324a;background:rgba(16,20,31,.8);font-size:18px}
+#vr-debug{position:fixed;left:8px;top:8px;z-index:9;margin:0;padding:6px 8px;background:rgba(0,0,0,.6);color:#7dffb0;font:11px/1.35 ui-monospace,Menlo,monospace;border-radius:8px;pointer-events:none;max-width:44vw;white-space:pre-wrap;word-break:break-word}
+#vr-start{position:fixed;inset:0;z-index:10;display:flex;align-items:center;justify-content:center;padding:24px;background:radial-gradient(circle at 50% 40%,#101a33,#05070d)}
+#vr-start .card{max-width:440px;text-align:center}
+#vr-start h1{margin:0 0 8px;font-size:28px}
+#vr-start p{margin:0 0 14px;color:#9aa6c0}
+#vr-start ul{text-align:left;margin:0 0 18px;padding-left:20px;color:#c9d3e8}
+#vr-start button{padding:12px 36px;border-radius:24px;border:0;background:#5aa2ff;color:#04101f;font-size:17px;font-weight:700}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<video id="vr-cam" playsinline muted autoplay></video>
+<div id="vr-drag"></div>
+<canvas id="vr-gl"></canvas>
+<canvas id="vr-hand"></canvas>
+<div id="vr-cross"></div>
+<div id="vr-score">Score 0 &nbsp;·&nbsp; Ammo 30</div>
+<div id="vr-hint">Tap the screen to fire at the crosshair. Show a hand and the rifle jumps into it: curl your index finger to fire. Open palm 1 second, or 🔍, to inspect and reload.</div>
+<div id="vr-hud">
+  <button id="vr-rot" aria-label="Turn rifle in hand">⟳</button>
+  <button id="vr-inspect" aria-label="Inspect">🔍</button>
+  <button id="vr-center" aria-label="Recenter">⌖</button>
+  <button id="vr-bug" aria-label="Toggle diagnostics">i</button>
+</div>
+<pre id="vr-debug">starting…</pre>
+<div id="vr-start"><div class="card">
+  <h1>AR Rifle</h1>
+  <p>Your back camera shows the room. Hold one hand in front of it, 30 to 60 cm away, whole hand in view. Lines are drawn over your hand when it is detected.</p>
+  <ul>
+    <li><b>Tap the screen:</b> fire (hold for full auto)</li>
+    <li><b>Show a hand:</b> the rifle jumps into it; curl your index finger to fire</li>
+    <li><b>Open palm 1 second, or tap 🔍:</b> inspect and reload</li>
+    <li><b>⟳ button:</b> turn the rifle in your hand if it points the wrong way</li>
+  </ul>
+  <button id="vr-go">Start</button>
+</div></div>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+const D = Math.PI / 180;
+const $ = s => document.querySelector(s);
+
+// ---------- diagnostics ----------
+const dbgState = {};
+function setDbg(k, v) {
+  dbgState[k] = v;
+  const el = $('#vr-debug');
+  if (el) el.textContent = Object.keys(dbgState).map(key => key + ': ' + dbgState[key]).join('\n');
+}
+addEventListener('error', e => setDbg('error', e.message));
+addEventListener('unhandledrejection', e => setDbg('error', String((e.reason && e.reason.message) || e.reason)));
+setDbg('page', window.top === window ? 'top-level' : 'IN A FRAME');
+$('#vr-bug').onclick = () => { const d = $('#vr-debug'); d.style.display = d.style.display === 'none' ? '' : 'none'; };
+
+// ---------- three.js scene ----------
+const video = $('#vr-cam');
+const canvas = $('#vr-gl');
+const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'high-performance' });
+renderer.useLegacyLights = true;
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setClearColor(0x000000, 0);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, 1, 0.02, 100);
+scene.add(camera);
+scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+scene.add(new THREE.HemisphereLight(0xdfeaff, 0x554433, 0.55));
+const sun = new THREE.DirectionalLight(0xfff3e0, 1.1); sun.position.set(1.2, 2, 1.5); scene.add(sun);
+const rim = new THREE.DirectionalLight(0x9ec5ff, 0.55); rim.position.set(-1.5, 0.5, -1); scene.add(rim);
+
+const handCv = $('#vr-hand'), hx = handCv.getContext('2d');
+let fpx = 800;
+function updateCamera() {
+  const W = innerWidth, H = innerHeight;
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const s = Math.max(W / vw, H / vh);
+  const tanFull = Math.tan(35 * D) * (vh / Math.max(vw, vh));
+  const tanVis = tanFull * (H / (vh * s));
+  camera.fov = 2 * Math.atan(tanVis) / D;
+  camera.aspect = W / H;
+  camera.updateProjectionMatrix();
+  fpx = (H / 2) / tanVis;
+  renderer.setSize(W, H, false);
+  handCv.width = W; handCv.height = H;
+}
+addEventListener('resize', updateCamera);
+video.addEventListener('resize', updateCamera);
+updateCamera();
+
+// ---------- the rifle: AK-style, built from extruded side profiles ----------
+function woodTexture() {
+  const c = document.createElement('canvas'); c.width = 256; c.height = 64;
+  const x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 0, 0, 64);
+  g.addColorStop(0, '#9a5524'); g.addColorStop(0.5, '#7d4119'); g.addColorStop(1, '#8e4c20');
+  x.fillStyle = g; x.fillRect(0, 0, 256, 64);
+  for (let i = 0; i < 170; i++) {
+    const y = Math.random() * 64;
+    x.strokeStyle = 'rgba(' + (50 + Math.random() * 60 | 0) + ',' + (20 + Math.random() * 20 | 0) + ',8,' + (0.12 + Math.random() * 0.28) + ')';
+    x.lineWidth = 0.5 + Math.random() * 2;
+    x.beginPath(); x.moveTo(0, y);
+    x.bezierCurveTo(80, y + Math.random() * 6 - 3, 170, y + Math.random() * 6 - 3, 256, y + Math.random() * 4 - 2);
+    x.stroke();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(2.5, 10);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const metal = new THREE.MeshPhongMaterial({ color: 0x40444b, specular: 0xa8afb8, shininess: 80 });
+const dark = new THREE.MeshPhongMaterial({ color: 0x1b1c20, specular: 0x555a60, shininess: 55 });
+const wood = new THREE.MeshPhongMaterial({ color: 0xffffff, map: woodTexture(), specular: 0x664422, shininess: 40 });
+
+const rifle = new THREE.Group();     // grip centre at the origin, barrel points down -Z, up is +Y
+const body = new THREE.Group();
+body.position.y = 0.03;
+rifle.add(body);
+
+// Side profile points are [forward, up] in metres, extruded sideways. forward = -Z in the model.
+function prof(pts, depth, mat, bevel = 0.003, hole = null) {
+  const s = new THREE.Shape();
+  pts.forEach((p, i) => (i ? s.lineTo(p[0], p[1]) : s.moveTo(p[0], p[1])));
+  if (hole) { const h = new THREE.Path(); hole.forEach((p, i) => (i ? h.lineTo(p[0], p[1]) : h.moveTo(p[0], p[1]))); s.holes.push(h); }
+  const g = new THREE.ExtrudeGeometry(s, { depth, bevelEnabled: true, bevelThickness: bevel, bevelSize: bevel, bevelSegments: 2, steps: 1 });
+  g.rotateY(Math.PI / 2);
+  g.translate(-depth / 2, 0, 0);
+  const m = new THREE.Mesh(g, mat);
+  body.add(m); return m;
+}
+function cylF(r, f0, f1, y, mat, x = 0) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, f1 - f0, 18), mat);
+  m.rotation.x = Math.PI / 2; m.position.set(x, y, -(f0 + f1) / 2);
+  body.add(m); return m;
+}
+function boxF(w, h, l, x, y, f, mat) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, l), mat);
+  m.position.set(x, y, -f); body.add(m); return m;
+}
+
+prof([[-0.14, 0.05], [-0.14, 0.108], [0.17, 0.108], [0.17, 0.05]], 0.04, metal);                    // receiver
+prof([[-0.135, 0.108], [-0.10, 0.126], [0.12, 0.126], [0.165, 0.11]], 0.036, dark);                 // dust cover
+prof([[-0.035, 0.05], [-0.035, 0.025], [-0.015, 0.005], [0.05, 0.005], [0.07, 0.03], [0.07, 0.05]], 0.012, metal, 0.002,
+     [[-0.022, 0.05], [-0.022, 0.03], [-0.008, 0.016], [0.045, 0.016], [0.057, 0.032], [0.057, 0.05]]); // trigger guard
+prof([[0.012, 0.046], [0.024, 0.046], [0.016, 0.02], [0.006, 0.02]], 0.006, dark, 0.001);            // trigger
+prof([[-0.012, 0.052], [0.034, 0.052], [0.006, -0.118], [-0.034, -0.118]], 0.034, wood, 0.004);      // pistol grip
+prof([[-0.14, 0.1], [-0.30, 0.07], [-0.315, -0.04], [-0.14, 0.04]], 0.034, wood, 0.004);            // stock
+prof([[-0.30, 0.072], [-0.318, 0.072], [-0.322, -0.045], [-0.312, -0.045]], 0.037, dark, 0.002);    // butt plate
+prof([[0.15, 0.04], [0.15, 0.094], [0.40, 0.09], [0.40, 0.048]], 0.046, wood, 0.004);               // lower handguard
+prof([[0.19, 0.105], [0.19, 0.13], [0.40, 0.125], [0.40, 0.105]], 0.034, wood, 0.003);              // upper handguard
+
+// curved magazine, plus ribs
+const front = [], rear = [], N = 10;
+for (let i = 0; i <= N; i++) {
+  const s = i / N, f = 0.05 + 0.13 * s * s, y = 0.05 - 0.21 * s;
+  front.push([f + 0.026, y]); rear.push([f - 0.026, y]);
+  if (i > 0 && i < N && i % 3 === 0) boxF(0.034, 0.004, 0.056, 0, y, f, metal);
+}
+prof(front.concat(rear.reverse()), 0.032, dark, 0.003);
+
+cylF(0.0105, 0.19, 0.50, 0.138, dark);                    // gas tube
+boxF(0.022, 0.05, 0.03, 0, 0.117, 0.515, metal);          // gas block
+cylF(0.0085, 0.15, 0.68, 0.098, metal);                   // barrel
+boxF(0.02, 0.03, 0.025, 0, 0.115, 0.62, metal);           // front sight base
+boxF(0.004, 0.03, 0.004, 0, 0.146, 0.62, dark);           // front sight post
+boxF(0.003, 0.028, 0.012, 0.009, 0.14, 0.62, dark);       // sight ears
+boxF(0.003, 0.028, 0.012, -0.009, 0.14, 0.62, dark);
+cylF(0.0125, 0.66, 0.72, 0.098, dark);                    // muzzle brake
+boxF(0.02, 0.012, 0.05, 0, 0.132, 0.12, metal);           // rear sight
+boxF(0.012, 0.01, 0.03, 0, 0.14, 0.105, dark);
+boxF(0.01, 0.012, 0.035, 0.026, 0.094, 0.07, metal);      // charging handle
+const knob = new THREE.Mesh(new THREE.SphereGeometry(0.008, 10, 8), metal); knob.position.set(0.032, 0.094, -0.085); body.add(knob);
+boxF(0.004, 0.014, 0.09, 0.022, 0.075, -0.02, dark);      // selector lever
+boxF(0.002, 0.028, 0.05, 0.021, 0.092, 0.03, dark);       // ejection port
+
+const muzzle = new THREE.Object3D();
+muzzle.position.set(0, 0.098, -0.73);
+body.add(muzzle);
+const ejector = new THREE.Object3D();
+ejector.position.set(0.03, 0.095, -0.03);
+body.add(ejector);
+
+function glowTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d');
+  const g = x.createRadialGradient(64, 64, 2, 64, 64, 62);
+  g.addColorStop(0, 'rgba(255,255,235,1)'); g.addColorStop(0.3, 'rgba(255,200,80,.9)'); g.addColorStop(1, 'rgba(255,120,0,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+}
+const flash = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
+flash.position.copy(muzzle.position); flash.scale.set(0.3, 0.3, 0.3); flash.visible = false;
+body.add(flash);
+
+const pivot = new THREE.Group();     // follows the hand (camera space)
+pivot.add(rifle);
+camera.add(pivot);
+
+// ---------- targets, bullets, particles ----------
+const targets = [];
+function placeTarget(t) {
+  const az = Math.random() * Math.PI * 2, el = (Math.random() - 0.3) * 0.7, dist = 2.5 + Math.random() * 3;
+  t.position.set(Math.sin(az) * Math.cos(el) * dist, Math.sin(el) * dist, -Math.cos(az) * Math.cos(el) * dist);
+  t.userData.base = t.position.clone(); t.userData.ph = Math.random() * 6.28;
+  t.visible = true;
+}
+for (let i = 0; i < 8; i++) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(0.2, 20, 14), new THREE.MeshPhongMaterial({ color: 0xff3b30, emissive: 0x661400, specular: 0xffffff, shininess: 60 }));
+  scene.add(m); placeTarget(m); targets.push(m);
+}
+const bullets = [], parts = [];
+const bulletGeo = new THREE.BoxGeometry(0.012, 0.012, 0.45);
+const bulletMat = new THREE.MeshBasicMaterial({ color: 0xffe08a });
+const partGeo = new THREE.BoxGeometry(0.03, 0.03, 0.03);
+const partMat = new THREE.MeshBasicMaterial({ color: 0xff6a4d });
+const shells = [];
+const shellGeo = new THREE.CylinderGeometry(0.0045, 0.0045, 0.024, 8);
+const shellMat = new THREE.MeshPhongMaterial({ color: 0xd9a441, specular: 0xffe9a8, shininess: 90 });
+function pop(t) {
+  for (let i = 0; i < 14; i++) {
+    const p = new THREE.Mesh(partGeo, partMat);
+    p.position.copy(t.position);
+    p.userData = { v: new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.2, Math.random() - 0.5).multiplyScalar(3), life: 0.7 };
+    scene.add(p); parts.push(p);
+  }
+  t.visible = false;
+  setTimeout(() => placeTarget(t), 900);
+}
+function segDist(a, b, c) {
+  const ab = b.clone().sub(a);
+  const t = Math.max(0, Math.min(1, c.clone().sub(a).dot(ab) / (ab.lengthSq() || 1)));
+  return a.clone().add(ab.multiplyScalar(t)).distanceTo(c);
+}
+
+// ---------- sound ----------
+let ac = null, noise = null;
+function initAudio() {
+  try {
+    ac = new (window.AudioContext || window.webkitAudioContext)();
+    ac.resume();
+    noise = ac.createBuffer(1, Math.floor(ac.sampleRate * 0.2), ac.sampleRate);
+    const d = noise.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  } catch (e) { ac = null; }
+}
+function shotSound() {
+  if (!ac) return;
+  const t = ac.currentTime;
+  const src = ac.createBufferSource(); src.buffer = noise;
+  const lp = ac.createBiquadFilter(); lp.type = 'lowpass';
+  lp.frequency.setValueAtTime(5000, t); lp.frequency.exponentialRampToValueAtTime(300, t + 0.15);
+  const g = ac.createGain(); g.gain.setValueAtTime(0.7, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.17);
+  src.connect(lp); lp.connect(g); g.connect(ac.destination); src.start(t); src.stop(t + 0.18);
+  const o = ac.createOscillator(), og = ac.createGain();
+  o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.12);
+  og.gain.setValueAtTime(0.6, t); og.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+  o.connect(og); og.connect(ac.destination); o.start(t); o.stop(t + 0.15);
+}
+
+function hitSound() {
+  if (!ac) return;
+  const t = ac.currentTime, o = ac.createOscillator(), g = ac.createGain();
+  o.type = 'triangle'; o.frequency.setValueAtTime(1100, t); o.frequency.exponentialRampToValueAtTime(500, t + 0.08);
+  g.gain.setValueAtTime(0.25, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+  o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + 0.1);
+}
+const cross = $('#vr-cross'); let crossOn = true;
+function markHit() { cross.classList.add('hit'); setTimeout(() => cross.classList.remove('hit'), 120); }
+
+// ---------- game state ----------
+const MAG = 30, HOLD_SCALE = 0.5, INSPECT_SCALE = 0.6, VIEW_SCALE = 0.45;
+let ammo = MAG, score = 0, recoil = 0, lastShot = 0, flashUntil = 0;
+let inspectUntil = 0, reloadAt = 0, tapFire = false, pendingShot = false;
+function hud() { $('#vr-score').innerHTML = 'Score ' + score + ' &nbsp;·&nbsp; ' + (ammo > 0 ? 'Ammo ' + ammo : 'Reloading…'); }
+function startInspect(now) { inspectUntil = now + 3500; ammo = MAG; reloadAt = 0; hud(); }
+$('#vr-inspect').onclick = () => startInspect(performance.now());
+
+function fire(now, aimCenter) {
+  camera.updateMatrixWorld(true);
+  const p = new THREE.Vector3(); muzzle.getWorldPosition(p);
+  let dir;
+  if (aimCenter) {                                   // no hand: aim at the crosshair, 8 m ahead
+    dir = new THREE.Vector3(0, 0, -8).applyMatrix4(camera.matrixWorld).sub(p).normalize();
+  } else {
+    const q = new THREE.Quaternion(); rifle.getWorldQuaternion(q);
+    dir = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+  }
+  dir.x += (Math.random() - 0.5) * 0.012; dir.y += (Math.random() - 0.5) * 0.012; dir.normalize();
+  const m = new THREE.Mesh(bulletGeo, bulletMat);
+  m.position.copy(p);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), dir);
+  m.userData = { v: dir.multiplyScalar(45), life: 1.4 };
+  scene.add(m); bullets.push(m);
+
+  // ejected brass
+  const sp = new THREE.Vector3(); ejector.getWorldPosition(sp);
+  const sq = new THREE.Quaternion(); rifle.getWorldQuaternion(sq);
+  const side = new THREE.Vector3(1, 0, 0).applyQuaternion(sq), up = new THREE.Vector3(0, 1, 0).applyQuaternion(sq);
+  const sh = new THREE.Mesh(shellGeo, shellMat);
+  sh.position.copy(sp);
+  sh.userData = { v: side.multiplyScalar(1.6 + Math.random() * 0.6).addScaledVector(up, 1 + Math.random() * 0.6), life: 0.9, spin: new THREE.Vector3(Math.random() * 20, Math.random() * 20, Math.random() * 20) };
+  scene.add(sh); shells.push(sh);
+
+  ammo--; lastShot = now; recoil = Math.min(1.5, recoil + 0.6); flashUntil = now + 55;
+  shotSound(); hud();
+}
+
+// ---------- head tracking (phone motion sensors) ----------
+let yaw = 0, pitch = 0, dev = null;
+const qmul = (a, b) => [
+  a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1],
+  a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0],
+  a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3],
+  a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2]];
+const qaxis = (x, y, z, a) => { const s = Math.sin(a / 2); return [x*s, y*s, z*s, Math.cos(a / 2)]; };
+function deviceQuat() {
+  const ang = (screen.orientation && screen.orientation.angle != null) ? screen.orientation.angle : (window.orientation || 0);
+  const e = qmul(qmul(qaxis(0, 1, 0, dev.a * D), qaxis(1, 0, 0, dev.b * D)), qaxis(0, 0, 1, -dev.g * D));
+  return qmul(qmul(e, qaxis(1, 0, 0, -Math.PI / 2)), qaxis(0, 0, 1, -ang * D));
+}
+const camQuat = () => dev ? qmul(qaxis(0, 1, 0, yaw), deviceQuat()) : qmul(qaxis(0, 1, 0, yaw), qaxis(1, 0, 0, pitch));
+function recenter() {
+  if (dev) {
+    const [x, y, z, w] = deviceQuat();
+    yaw = -Math.atan2(2 * (x*z + y*w), 1 - 2 * (x*x + y*y));
+  } else { yaw = 0; pitch = 0; }
+}
+$('#vr-center').onclick = recenter;
+
+const drag = $('#vr-drag'); let last = null;
+drag.addEventListener('pointerdown', e => { if (ac && ac.state === 'suspended') ac.resume(); last = [e.clientX, e.clientY]; tapFire = true; drag.setPointerCapture(e.pointerId); });
+drag.addEventListener('pointermove', e => {
+  if (!last) return;
+  if (!dev) {
+    yaw += (e.clientX - last[0]) * 0.005;
+    pitch = Math.max(-1.4, Math.min(1.4, pitch + (e.clientY - last[1]) * 0.005));
+  }
+  last = [e.clientX, e.clientY];
+});
+const release = () => { last = null; tapFire = false; };
+drag.addEventListener('pointerup', release);
+drag.addEventListener('pointercancel', release);
+drag.addEventListener('lostpointercapture', release);
+addEventListener('blur', release);
+
+async function enableMotion() {
+  try {
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      const r = await DeviceOrientationEvent.requestPermission();
+      if (r !== 'granted') throw new Error('permission ' + r);
+    }
+    let got = false;
+    const h = e => {
+      if (e.alpha == null) return;
+      const first = !dev;
+      dev = { a: e.alpha, b: e.beta, g: e.gamma };
+      got = true;
+      if (first) { recenter(); setDbg('motion', 'ok'); }
+    };
+    addEventListener('deviceorientation', h);
+    setTimeout(() => { if (!got) { removeEventListener('deviceorientation', h); setDbg('motion', 'no sensor events (drag to look)'); } }, 1500);
+  } catch (err) { setDbg('motion', 'failed: ' + (err.message || err)); }
+}
+
+// ---------- camera ----------
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    document.documentElement.classList.add('cam');
+    updateCamera();
+    setDbg('camera', 'ok ' + video.videoWidth + 'x' + video.videoHeight);
+    return true;
+  } catch (err) {
+    setDbg('camera', 'failed: ' + (err.name || '') + ' ' + (err.message || ''));
+    return false;
+  }
+}
+
+// ---------- hand lines ----------
+const CONN = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const FCOL = ['#ff7a7a', '#ffd166', '#7dffb0', '#6ec8ff', '#c792ff'];   // thumb, index, middle, ring, pinky
+const fingerOf = j => (j <= 4 ? 0 : j <= 8 ? 1 : j <= 12 ? 2 : j <= 16 ? 3 : 4);
+let smooth = null;
+function clearHand() { hx.clearRect(0, 0, handCv.width, handCv.height); smooth = null; }
+function drawHand(pts, firing) {
+  hx.clearRect(0, 0, handCv.width, handCv.height);
+  hx.lineCap = 'round'; hx.lineWidth = 4;
+  for (const [a, b] of CONN) {
+    const palm = (a === 0 && (b === 5 || b === 17)) || (a === 5 && b === 9) || (a === 9 && b === 13) || (a === 13 && b === 17);
+    const col = palm ? '#ffffff' : FCOL[fingerOf(b)];
+    hx.strokeStyle = col; hx.shadowColor = col; hx.shadowBlur = 10;
+    hx.beginPath(); hx.moveTo(pts[a][0], pts[a][1]); hx.lineTo(pts[b][0], pts[b][1]); hx.stroke();
+  }
+  hx.shadowBlur = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const tip = i === 4 || i === 8 || i === 12 || i === 16 || i === 20;
+    hx.fillStyle = tip ? (firing && i === 8 ? '#ff4d4d' : FCOL[fingerOf(i)]) : '#ffffff';
+    hx.beginPath(); hx.arc(pts[i][0], pts[i][1], tip ? 7 : 4, 0, 6.2832); hx.fill();
+  }
+}
+
+// ---------- hand -> rifle ----------
+function toScreen(p) {
+  const W = innerWidth, H = innerHeight, vw = video.videoWidth, vh = video.videoHeight;
+  const s = Math.max(W / vw, H / vh);
+  return [p.x * vw * s + (W - vw * s) / 2, p.y * vh * s + (H - vh * s) / 2, s];
+}
+const d3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+
+let rotStep = 0;
+try { rotStep = parseInt(localStorage.getItem('rifle-rot') || '0', 10) || 0; } catch (e) {}
+$('#vr-rot').onclick = () => { rotStep = (rotStep + 1) % 4; try { localStorage.setItem('rifle-rot', String(rotStep)); } catch (e) {} };
+
+let state = 'none', armed = false, trigger = false, lastSeen = 0, openCount = 0, havePose = false;
+const handPos = new THREE.Vector3(), handQuat = new THREE.Quaternion(), inspectPos = new THREE.Vector3();
+const tmpQ = new THREE.Quaternion(), tmpM = new THREE.Matrix4();
+
+function onHand(res, now) {
+  const lm = res.landmarks && res.landmarks[0];
+  if (!lm) {
+    if (now - lastSeen > 300) { state = 'none'; trigger = false; armed = false; openCount = 0; clearHand(); }
+    setDbg('hand', 'none'); return;
+  }
+  lastSeen = now;
+  const wl = (res.worldLandmarks && res.worldLandmarks[0]) || lm;
+  setDbg('hand', 'SEEN');
+
+  const ratio = (tip, mcp) => d3(wl[tip], wl[0]) / d3(wl[mcp], wl[0]);
+  const ri = ratio(8, 5), rm = ratio(12, 9), rr = ratio(16, 13), rp = ratio(20, 17);
+  const open = ri > 1.7 && rm > 1.7 && rr > 1.7 && rp > 1.7;
+  openCount = open ? openCount + 1 : 0;
+  if (openCount === 25) startInspect(now);
+  if (ri > 1.5) armed = true;
+  if (!trigger && armed && ri < 1.2) { trigger = true; pendingShot = true; }   // squeeze: always one shot
+  else if (trigger && ri > 1.4) trigger = false;                              // release, with a gap so it can't flicker
+  state = now < inspectUntil ? 'inspect' : 'hold';
+  setDbg('state', state + (trigger ? ' FIRE' : '') + '  idx ' + ri.toFixed(2));
+
+  // smoothed screen points, used for both the lines and the rifle position
+  const raw = lm.map(toScreen);
+  if (!smooth) smooth = raw.map(p => [p[0], p[1]]);
+  for (let i = 0; i < raw.length; i++) { smooth[i][0] += (raw[i][0] - smooth[i][0]) * 0.6; smooth[i][1] += (raw[i][1] - smooth[i][1]) * 0.6; }
+  drawHand(smooth, trigger);
+
+  const s = raw[0][2], vw = video.videoWidth, vh = video.videoHeight;
+  const lpx = Math.hypot((lm[9].x - lm[0].x) * vw, (lm[9].y - lm[0].y) * vh, (lm[9].z - lm[0].z) * vw) * s || 1;
+  const depth = Math.max(0.15, Math.min(1.2, fpx * 0.095 / lpx));
+  const px = (smooth[0][0] + smooth[9][0]) / 2, py = (smooth[0][1] + smooth[9][1]) / 2;
+  const ray = d => new THREE.Vector3((px - innerWidth / 2) / fpx * d, -(py - innerHeight / 2) / fpx * d, -d);
+  handPos.copy(ray(depth));
+  inspectPos.copy(ray(0.9));
+
+  // wrist -> knuckles = barrel direction, index side = up
+  const v = (i, j) => new THREE.Vector3(wl[i].x - wl[j].x, -(wl[i].y - wl[j].y), -(wl[i].z - wl[j].z));
+  const f = v(9, 0).normalize();
+  const u = v(5, 17); u.sub(f.clone().multiplyScalar(u.dot(f))).normalize();
+  const r = new THREE.Vector3().crossVectors(f, u);
+  handQuat.setFromRotationMatrix(tmpM.makeBasis(r, u, f.clone().negate()));
+  handQuat.multiply(tmpQ.setFromAxisAngle(new THREE.Vector3(0, 1, 0), rotStep * Math.PI / 2));
+  havePose = true;
+}
+
+async function startHands() {
+  setDbg('hands', 'loading library…');
+  try {
+    const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+    const { HandLandmarker, FilesetResolver } = await import(base + '/vision_bundle.mjs');
+    setDbg('hands', 'loading model…');
+    const fileset = await FilesetResolver.forVisionTasks(base + '/wasm');
+    const make = delegate => HandLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: MODEL, delegate },
+      runningMode: 'VIDEO', numHands: 1,
+      minHandDetectionConfidence: 0.3, minHandPresenceConfidence: 0.3, minTrackingConfidence: 0.3 });
+    if (video.readyState < 2) await new Promise(r => video.addEventListener('loadeddata', r, { once: true }));
+    let lmk, delegate = 'GPU';
+    try { lmk = await make('GPU'); lmk.detectForVideo(video, performance.now()); }
+    catch (e) { setDbg('gpu', 'failed, using CPU'); delegate = 'CPU'; lmk = await make('CPU'); }
+    setDbg('hands', 'ready (' + delegate + ')');
+
+    let lastRun = 0, frames = 0, t0 = performance.now(), errs = 0, switching = false;
+    const step = () => {
+      requestAnimationFrame(step);
+      const now = performance.now();
+      if (switching || video.readyState < 2 || now - lastRun < 30) return;
+      lastRun = now;
+      try {
+        const res = lmk.detectForVideo(video, now);
+        frames++;
+        if (now - t0 > 1000) { setDbg('detect', frames + '/s'); frames = 0; t0 = now; }
+        onHand(res, now);
+      } catch (e) {
+        errs++; setDbg('error', 'detect: ' + (e.message || e));
+        if (errs === 3 && delegate === 'GPU') {
+          switching = true; delegate = 'CPU';
+          make('CPU').then(l => { lmk = l; switching = false; setDbg('hands', 'ready (CPU)'); });
+        }
+      }
+    };
+    requestAnimationFrame(step);
+  } catch (err) { setDbg('hands', 'FAILED: ' + (err.message || err)); }
+}
+
+// ---------- main loop ----------
+const vPos = new THREE.Vector3(), vQuat = new THREE.Quaternion(), vEuler = new THREE.Euler(), vOff = new THREE.Vector3();
+let prev = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((now - prev) / 1000, 0.1); prev = now;
+
+  const q = camQuat(); camera.quaternion.set(q[0], q[1], q[2], q[3]);
+
+  const t = now / 1000, k = 1 - Math.exp(-dt * (now - lastShot < 200 ? 10 : 22));
+  const handOn = state !== 'none' && havePose && (now - lastSeen) < 400;
+  const inspecting = now < inspectUntil;
+  if (inspecting) {
+    pivot.position.lerp(handOn ? inspectPos : vPos.set(0, 0, -0.9), k);
+    pivot.quaternion.slerp(vQuat.setFromEuler(vEuler.set(0.3 + 0.15 * Math.sin(t * 0.9), t * 1.5, 0.12)), k);
+    rifle.scale.setScalar(INSPECT_SCALE);
+    rifle.position.lerp(vOff.set(0, -0.05, 0.3 * INSPECT_SCALE), 0.3);
+    rifle.rotation.set(0, 0, 0);
+  } else {
+    if (handOn) {
+      pivot.position.lerp(handPos, k);
+      pivot.quaternion.slerp(handQuat, k);
+      rifle.scale.setScalar(HOLD_SCALE);
+    } else {
+      const halfH = Math.tan(camera.fov * D / 2) * 0.6, halfW = halfH * camera.aspect;
+      pivot.position.lerp(vPos.set(halfW * 0.5, -halfH * 0.45, -0.6), k);
+      pivot.quaternion.slerp(vQuat.setFromEuler(vEuler.set(0.04, 0.2, 0)), k);
+      rifle.scale.setScalar(VIEW_SCALE);
+    }
+    rifle.position.lerp(vOff.set(0, 0, recoil * 0.03), 0.5);
+    rifle.rotation.set(recoil * 0.1, 0, 0);
+    const want = (trigger && handOn) || tapFire || pendingShot;
+    if (want && ammo > 0 && now - lastShot > 100) { fire(now, !handOn); pendingShot = false; }
+    if (!want || ammo <= 0) pendingShot = false;
+  }
+  const showCross = !handOn && !inspecting;
+  if (showCross !== crossOn) { crossOn = showCross; cross.style.display = showCross ? '' : 'none'; }
+  if (ammo <= 0 && !reloadAt) reloadAt = now + 1500;
+  if (reloadAt && now > reloadAt) { ammo = MAG; reloadAt = 0; hud(); }
+  recoil = Math.max(0, recoil - dt * 9);
+  flash.visible = !inspecting && now < flashUntil;
+  if (flash.visible) { const s = 0.22 + Math.random() * 0.2; flash.scale.set(s, s, s); flash.material.rotation = Math.random() * 6; }
+
+  for (const tg of targets) {
+    if (!tg.visible) continue;
+    const b = tg.userData.base, ph = tg.userData.ph;
+    tg.position.set(b.x + Math.sin(t * 0.7 + ph) * 0.4, b.y + Math.cos(t * 0.6 + ph) * 0.25, b.z);
+  }
+  for (let i = shells.length - 1; i >= 0; i--) {
+    const s = shells[i];
+    s.userData.v.y -= 7 * dt;
+    s.position.addScaledVector(s.userData.v, dt);
+    s.rotation.x += s.userData.spin.x * dt; s.rotation.y += s.userData.spin.y * dt;
+    s.userData.life -= dt;
+    if (s.userData.life <= 0) { scene.remove(s); shells.splice(i, 1); }
+  }
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i], from = b.position.clone();
+    b.position.addScaledVector(b.userData.v, dt);
+    b.userData.life -= dt;
+    let hit = false;
+    for (const tg of targets) {
+      if (tg.visible && segDist(from, b.position, tg.position) < 0.22) { pop(tg); score++; hud(); hitSound(); markHit(); hit = true; break; }
+    }
+    if (hit || b.userData.life <= 0) { scene.remove(b); bullets.splice(i, 1); }
+  }
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.userData.v.y -= 6 * dt;
+    p.position.addScaledVector(p.userData.v, dt);
+    p.userData.life -= dt;
+    p.scale.setScalar(Math.max(0.01, p.userData.life / 0.7));
+    if (p.userData.life <= 0) { scene.remove(p); parts.splice(i, 1); }
+  }
+
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(frame);
+
+// ---------- start ----------
+$('#vr-go').onclick = async () => {
+  $('#vr-start').remove();
+  initAudio();
+  await enableMotion();
+  if (await startCamera()) startHands();
+  hud();
+};
+</script>
+</body>
+</html>
